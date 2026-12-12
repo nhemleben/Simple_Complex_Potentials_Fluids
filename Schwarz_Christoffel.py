@@ -76,7 +76,9 @@ class SchwarzChristoffelMap:
             incoming.real * outgoing.real + incoming.imag * outgoing.imag,
         )
         exterior_turns = turns / np.pi
-        if np.any(exterior_turns <= -1.0) or np.any(exterior_turns >= 1.0):
+        if np.any(np.less_equal(exterior_turns, -1.0)) or np.any(
+            np.greater_equal(exterior_turns, 1.0)
+        ):
             raise ValueError("polygon contains a degenerate interior angle")
         if not np.isclose(np.sum(exterior_turns), 2.0, atol=1e-10):
             raise ValueError("polygon must be simple and counter-clockwise")
@@ -203,7 +205,8 @@ class SchwarzChristoffelMap:
 
         def integrand(parameter: float) -> complex:
             zeta = start + parameter * direction
-            return self.derivative(zeta) * direction
+            derivative = complex(np.asarray(self.derivative(zeta)).item())
+            return derivative * direction
 
         real_part = quad(
             lambda value: float(integrand(value).real),
@@ -226,7 +229,8 @@ class SchwarzChristoffelMap:
     def _integrate_arc(self, radius: float, stop_angle: float) -> complex:
         def integrand(theta: float) -> complex:
             zeta = radius * np.exp(1j * theta)
-            return self.derivative(zeta) * 1j * zeta
+            derivative = complex(np.asarray(self.derivative(zeta)).item())
+            return derivative * 1j * zeta
 
         real_part = quad(
             lambda value: float(integrand(value).real),
@@ -287,12 +291,13 @@ class SchwarzChristoffelMap:
         max_iterations: int = 50,
     ) -> complex:
         """Invert the map for a point in the exterior of the object."""
+        if self.contains(z):
+            raise ValueError(f"z={z!r} lies inside or on the polygon")
         linear_guess = (z - self.vertices.mean()) / self.derivative_scale
         angles = np.linspace(
             0.0, 2.0 * np.pi, initial_guesses, endpoint=False
         )
         seeds = [linear_guess, *np.exp(1j * angles)]
-        best: tuple[float, complex] | None = None
 
         for seed in seeds:
             zeta = complex(seed)
@@ -306,21 +311,49 @@ class SchwarzChristoffelMap:
                 if abs(derivative) <= np.finfo(float).eps:
                     break
                 step = residual / derivative
-                zeta -= step
+                candidate = zeta - step
+                if abs(candidate) < 1.0:
+                    candidate = (
+                        (1.0 + 1e-10) * candidate / max(
+                            abs(candidate), np.finfo(float).eps
+                        )
+                    )
+                zeta = candidate
                 if abs(step) <= 1e-12 * (1.0 + abs(zeta)):
                     break
 
             final_value = complex(np.asarray(self.map(zeta)).item())
             error = float(abs(final_value - z))
             if error <= 1e-9 * (1.0 + abs(z)) and abs(zeta) >= 1.0 - 1e-8:
-                if best is None or error < best[0]:
-                    best = (error, zeta)
+                return zeta
 
-        if best is None:
-            raise ValueError(
-                f"Could not find an exterior inverse-map solution for z={z!r}"
-            )
-        return best[1]
+        raise ValueError(
+            f"Could not find an exterior inverse-map solution for z={z!r}"
+        )
+
+    def contains(self, z: complex) -> bool:
+        """Return whether z lies inside or on the physical polygon."""
+        x = z.real
+        y = z.imag
+        inside = False
+        for start, stop in zip(
+            self.vertices, np.roll(self.vertices, -1)
+        ):
+            x1, y1 = start.real, start.imag
+            x2, y2 = stop.real, stop.imag
+            cross = (x - x1) * (y2 - y1) - (y - y1) * (x2 - x1)
+            dot = (x - x1) * (x2 - x1) + (y - y1) * (y2 - y1)
+            length_squared = (x2 - x1) ** 2 + (y2 - y1) ** 2
+            if (
+                abs(cross) <= 1e-12 * max(1.0, length_squared)
+                and 0.0 <= dot <= length_squared
+            ):
+                return True
+            if (y1 > y) != (y2 > y):
+                intersection = (x2 - x1) * (y - y1) / (y2 - y1) + x1
+                if x < intersection:
+                    inside = not inside
+        return inside
 
 
 class MappedComplexFlow:
@@ -344,6 +377,18 @@ class MappedComplexFlow:
             * circle_map.derivative_scale
             * np.exp(-1j * angle)
         )
+        self._inverse_cache: dict[complex, complex] = {}
+
+    def _circle_coordinate(self, z: complex) -> complex:
+        coordinate = complex(z)
+        cached = self._inverse_cache.get(coordinate)
+        if cached is not None:
+            return cached
+        cached = self.circle_map.inverse(coordinate)
+        if len(self._inverse_cache) >= 10000:
+            self._inverse_cache.clear()
+        self._inverse_cache[coordinate] = cached
+        return cached
 
     def potential_on_circle_plane(self, zeta: ArrayLike) -> complex | ComplexArray:
         """Evaluate the complex potential at a circle-plane coordinate."""
@@ -361,7 +406,7 @@ class MappedComplexFlow:
         z_array = np.asarray(z, dtype=np.complex128)
         if z_array.ndim == 0:
             return self.potential_on_circle_plane(
-                self.circle_map.inverse(complex(z_array))
+                self._circle_coordinate(complex(z_array))
             )
         return np.asarray(
             [self.__call__(point) for point in z_array.flat],
@@ -372,7 +417,7 @@ class MappedComplexFlow:
         """Evaluate d(Omega)/dz, whose real/imaginary parts are u and -v."""
         z_array = np.asarray(z, dtype=np.complex128)
         if z_array.ndim == 0:
-            zeta = self.circle_map.inverse(complex(z_array))
+            zeta = self._circle_coordinate(complex(z_array))
             coefficient = self._circle_flow_coefficient
             potential_derivative = (
                 coefficient
